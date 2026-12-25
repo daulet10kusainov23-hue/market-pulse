@@ -955,6 +955,8 @@ def show_crypto_potential(message, lang):
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         save_ping(); self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
+    def do_HEAD(self):
+        save_ping(); self.send_response(200); self.end_headers()
 
 def run_health_server():
     server = HTTPServer(("0.0.0.0", 10000), HealthHandler)
