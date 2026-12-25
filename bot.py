@@ -64,6 +64,24 @@ def get_uptime():
     parts.append(f"{seconds} сек")
     return " ".join(parts)
 
+def get_last_ping():
+    try:
+        if os.path.exists(LAST_PING_FILE):
+            with open(LAST_PING_FILE) as f:
+                return float(f.read().strip())
+    except:
+        pass
+    return time.time()
+
+def get_bot_status():
+    last_ping = get_last_ping()
+    time_since_ping = time.time() - last_ping
+    if time_since_ping < 60: status = "🟢 Онлайн"
+    elif time_since_ping < 120: status = "🟡 Замедление"
+    elif time_since_ping < 300: status = "🟠 Проблемы"
+    else: status = "🔴 Офлайн"
+    return {"status": status, "uptime": get_uptime(), "last_ping_seconds": int(time_since_ping)}
+
 def is_pro(user_id):
     if user_id == OWNER_ID: return True
     User = Query()
@@ -569,6 +587,92 @@ def callback_lang(call):
         bot.send_message(uid, lang["welcome_back"].format(name=call.from_user.first_name, days=days, pro_status=pro_status), parse_mode="Markdown", reply_markup=main_menu(lang))
     else: bot.send_message(uid, lang["welcome_no_access"].format(owner=OWNER_USERNAME), parse_mode="Markdown")
 
+@bot.message_handler(commands=['me'])
+def cmd_me(message):
+    if not is_allowed(message.from_user.id): return
+    lang = get_lang(message); uid = message.from_user.id; save_ping()
+    days = days_left(uid); pro = is_pro(uid); sig_today = get_signals_today(uid)
+    pro_status = "🔓 PRO" if pro else "🆓 Бесплатно"
+    sig_limit = "∞" if pro else str(FREE_SIGNALS_PER_DAY)
+    bot.send_message(uid, lang["profile"].format(uid=uid, days=days, pro_status=pro_status, sig_today=sig_today, sig_limit=sig_limit, owner=OWNER_USERNAME), parse_mode="Markdown", reply_markup=main_menu(lang))
+
+@bot.message_handler(commands=['alerts'])
+def cmd_alerts(message):
+    if not is_allowed(message.from_user.id): return
+    lang = get_lang(message)
+    alerts = json.load(open("alerts.json")) if os.path.exists("alerts.json") else []
+    my = [a for a in alerts if a["chat_id"] == message.chat.id]
+    if not my: bot.reply_to(message, lang["no_alerts"], reply_markup=main_menu(lang)); return
+    text = lang["alerts_list"]
+    for i, a in enumerate(my, 1):
+        try: text += f"{i}. *{a['ticker']}*: target ${a['target']:.2f} | now ${get_price(a['ticker'])['price']:.2f}\n"
+        except: text += f"{i}. *{a['ticker']}*: target ${a['target']:.2f}\n"
+    text += "\n/delalert NUMBER"
+    bot.send_message(message.chat.id, text, parse_mode="Markdown", reply_markup=main_menu(lang))
+
+@bot.message_handler(commands=['price'])
+def send_price(message):
+    if not is_allowed(message.from_user.id): return
+    lang = get_lang(message)
+    try:
+        t = message.text.split()[1].upper(); d = get_price(t)
+        if d is None: bot.reply_to(message, lang["wrong_ticker"]); return
+        e = "📈" if d["change"] >= 0 else "📉"
+        bot.send_message(message.chat.id, lang["price"].format(name=t, price=d["price"], emoji=e, change=d["change"]), parse_mode="Markdown", reply_markup=main_menu(lang))
+    except: bot.reply_to(message, lang["wrong_ticker"])
+
+@bot.message_handler(commands=['rsi'])
+def cmd_rsi(message):
+    if not is_allowed(message.from_user.id): return
+    lang = get_lang(message)
+    try:
+        t = message.text.split()[1].upper(); d = get_price(t)
+        if d is None: bot.reply_to(message, lang["wrong_ticker"]); return
+        r = get_rsi(t); s = "🔴" if r>=70 else "🟢" if r<=30 else "⚪" if 40<=r<=60 else "🟠" if r>60 else "🟡"
+        bot.send_message(message.chat.id, lang["rsi"].format(ticker=t, price=d["price"], rsi=r, signal=s), parse_mode="Markdown", reply_markup=main_menu(lang))
+    except: bot.reply_to(message, lang["wrong_ticker"])
+
+@bot.message_handler(commands=['chart'])
+def cmd_chart(message):
+    if not is_allowed(message.from_user.id): return
+    lang = get_lang(message)
+    try:
+        t = message.text.split()[1].upper(); d = get_price(t)
+        if d is None: bot.reply_to(message, lang["wrong_ticker"]); return
+        bot.send_message(message.chat.id, lang["chart"].format(ticker=t, price=d["price"], link=get_chart_link(t)), parse_mode="Markdown", reply_markup=main_menu(lang), disable_web_page_preview=False)
+    except: bot.reply_to(message, lang["wrong_ticker"])
+
+@bot.message_handler(commands=['alert'])
+def cmd_alert(message):
+    if not is_allowed(message.from_user.id): return
+    lang = get_lang(message)
+    try:
+        p = message.text.split(); t, target = p[1].upper(), float(p[2])
+        alerts = json.load(open("alerts.json")) if os.path.exists("alerts.json") else []
+        alerts.append({"chat_id": message.chat.id, "ticker": t, "target": target, "direction": "above" if target > get_price(t)["price"] else "below"})
+        json.dump(alerts, open("alerts.json", "w"))
+        bot.reply_to(message, lang["alert_set"].format(ticker=t, target=target), reply_markup=main_menu(lang))
+    except: bot.reply_to(message, "❌ /alert TICKER PRICE")
+
+@bot.message_handler(commands=['delalert'])
+def cmd_delalert(message):
+    if not is_allowed(message.from_user.id): return
+    lang = get_lang(message)
+    try:
+        idx = int(message.text.split()[1]) - 1
+        alerts = json.load(open("alerts.json")) if os.path.exists("alerts.json") else []
+        my = [a for a in alerts if a["chat_id"] == message.chat.id]
+        if idx < 0 or idx >= len(my): bot.reply_to(message, "❌"); return
+        removed = my[idx]; alerts.remove(removed); json.dump(alerts, open("alerts.json", "w"))
+        bot.reply_to(message, lang["del_alert"].format(ticker=removed["ticker"]), reply_markup=main_menu(lang))
+    except: bot.reply_to(message, "❌ /delalert NUMBER")
+
+@bot.message_handler(commands=['lang'])
+def cmd_lang(message):
+    if not is_allowed(message.from_user.id): return
+    lang = get_lang(message); save_ping()
+    bot.send_message(message.chat.id, lang["choose"], reply_markup=lang_menu())
+
 # ─── КНОПКИ ──────────────────────────────────────────────
 @bot.message_handler(func=lambda m: True)
 def handle_buttons(message):
@@ -759,91 +863,6 @@ def show_tariff_usdt(message, lang, days, amount):
 def show_tariff_ton(message, lang, days, amount):
     bot.send_message(message.chat.id, lang[f"tariff_{days}_ton"].format(ton=TON_ADDRESS, owner=OWNER_USERNAME), parse_mode="Markdown", reply_markup=main_menu(lang))
 
-@bot.message_handler(commands=['me'])
-def cmd_me(message):
-    if not is_allowed(message.from_user.id): return
-    lang = get_lang(message); uid = message.from_user.id; save_ping()
-    days = days_left(uid); pro = is_pro(uid); sig_today = get_signals_today(uid)
-    pro_status = "🔓 PRO" if pro else "🆓 Бесплатно"
-    sig_limit = "∞" if pro else str(FREE_SIGNALS_PER_DAY)
-    bot.send_message(uid, lang["profile"].format(uid=uid, days=days, pro_status=pro_status, sig_today=sig_today, sig_limit=sig_limit, owner=OWNER_USERNAME), parse_mode="Markdown", reply_markup=main_menu(lang))
-
-@bot.message_handler(commands=['alerts'])
-def cmd_alerts(message):
-    if not is_allowed(message.from_user.id): return
-    lang = get_lang(message)
-    alerts = json.load(open("alerts.json")) if os.path.exists("alerts.json") else []
-    my = [a for a in alerts if a["chat_id"] == message.chat.id]
-    if not my: bot.reply_to(message, lang["no_alerts"], reply_markup=main_menu(lang)); return
-    text = lang["alerts_list"]
-    for i, a in enumerate(my, 1):
-        try: text += f"{i}. *{a['ticker']}*: target ${a['target']:.2f} | now ${get_price(a['ticker'])['price']:.2f}\n"
-        except: text += f"{i}. *{a['ticker']}*: target ${a['target']:.2f}\n"
-    text += "\n/delalert NUMBER"
-    bot.send_message(message.chat.id, text, parse_mode="Markdown", reply_markup=main_menu(lang))
-
-@bot.message_handler(commands=['price'])
-def send_price(message):
-    if not is_allowed(message.from_user.id): return
-    lang = get_lang(message)
-    try:
-        t = message.text.split()[1].upper(); d = get_price(t)
-        if d is None: bot.reply_to(message, lang["wrong_ticker"]); return
-        e = "📈" if d["change"] >= 0 else "📉"
-        bot.send_message(message.chat.id, lang["price"].format(name=t, price=d["price"], emoji=e, change=d["change"]), parse_mode="Markdown", reply_markup=main_menu(lang))
-    except: bot.reply_to(message, lang["wrong_ticker"])
-
-@bot.message_handler(commands=['rsi'])
-def cmd_rsi(message):
-    if not is_allowed(message.from_user.id): return
-    lang = get_lang(message)
-    try:
-        t = message.text.split()[1].upper(); d = get_price(t)
-        if d is None: bot.reply_to(message, lang["wrong_ticker"]); return
-        r = get_rsi(t); s = "🔴" if r>=70 else "🟢" if r<=30 else "⚪" if 40<=r<=60 else "🟠" if r>60 else "🟡"
-        bot.send_message(message.chat.id, lang["rsi"].format(ticker=t, price=d["price"], rsi=r, signal=s), parse_mode="Markdown", reply_markup=main_menu(lang))
-    except: bot.reply_to(message, lang["wrong_ticker"])
-
-@bot.message_handler(commands=['chart'])
-def cmd_chart(message):
-    if not is_allowed(message.from_user.id): return
-    lang = get_lang(message)
-    try:
-        t = message.text.split()[1].upper(); d = get_price(t)
-        if d is None: bot.reply_to(message, lang["wrong_ticker"]); return
-        bot.send_message(message.chat.id, lang["chart"].format(ticker=t, price=d["price"], link=get_chart_link(t)), parse_mode="Markdown", reply_markup=main_menu(lang), disable_web_page_preview=False)
-    except: bot.reply_to(message, lang["wrong_ticker"])
-
-@bot.message_handler(commands=['alert'])
-def cmd_alert(message):
-    if not is_allowed(message.from_user.id): return
-    lang = get_lang(message)
-    try:
-        p = message.text.split(); t, target = p[1].upper(), float(p[2])
-        alerts = json.load(open("alerts.json")) if os.path.exists("alerts.json") else []
-        alerts.append({"chat_id": message.chat.id, "ticker": t, "target": target, "direction": "above" if target > get_price(t)["price"] else "below"})
-        json.dump(alerts, open("alerts.json", "w"))
-        bot.reply_to(message, lang["alert_set"].format(ticker=t, target=target), reply_markup=main_menu(lang))
-    except: bot.reply_to(message, "❌ /alert TICKER PRICE")
-
-@bot.message_handler(commands=['delalert'])
-def cmd_delalert(message):
-    if not is_allowed(message.from_user.id): return
-    lang = get_lang(message)
-    try:
-        idx = int(message.text.split()[1]) - 1
-        alerts = json.load(open("alerts.json")) if os.path.exists("alerts.json") else []
-        my = [a for a in alerts if a["chat_id"] == message.chat.id]
-        if idx < 0 or idx >= len(my): bot.reply_to(message, "❌"); return
-        removed = my[idx]; alerts.remove(removed); json.dump(alerts, open("alerts.json", "w"))
-        bot.reply_to(message, lang["del_alert"].format(ticker=removed["ticker"]), reply_markup=main_menu(lang))
-    except: bot.reply_to(message, "❌ /delalert NUMBER")
-
-@bot.message_handler(commands=['lang'])
-def cmd_lang(message):
-    if not is_allowed(message.from_user.id): return
-    lang = get_lang(message); save_ping()
-    bot.send_message(message.chat.id, lang["choose"], reply_markup=lang_menu())
 
 # ─── ОБРАБОТЧИКИ ────────────────────────────────────────
 def process_ticker(message, lang):
@@ -959,11 +978,21 @@ class HealthHandler(BaseHTTPRequestHandler):
         save_ping(); self.send_response(200); self.end_headers()
 
 def run_health_server():
-    server = HTTPServer(("0.0.0.0", 10000), HealthHandler)
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
     server.serve_forever()
 
 threading.Thread(target=run_health_server, daemon=True).start()
 
 if __name__ == '__main__':
     print("Market Pulse запущен")
+    try:
+        bot.delete_webhook(drop_pending_updates=False)
+    except Exception as e:
+        print(f"delete_webhook failed: {e}")
+    try:
+        me = bot.get_me()
+        print(f"Bot authorized as @{me.username}")
+    except Exception as e:
+        print(f"get_me failed: {e}")
     bot.infinity_polling()
