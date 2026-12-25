@@ -8,6 +8,9 @@ import traceback
 import sys
 from telebot import apihelper, types
 from tinydb import TinyDB, Query
+from tinydb.storages import Storage, JSONStorage
+from urllib.parse import urlparse, parse_qs, unquote
+import ssl
 from datetime import datetime, timedelta
 import shutil
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -32,7 +35,207 @@ FIRST_PAYMENT_DISCOUNT = 20
 
 bot = telebot.TeleBot(TOKEN)
 
-DB = TinyDB("users.json")
+# ─── ХРАНИЛИЩЕ ──────────────────────────────────────────
+# Если задан DATABASE_URL (PostgreSQL: Render / Neon / Supabase), вся база TinyDB
+# хранится одной JSON-строкой в таблице Postgres и переживает редеплои Render.
+# Если DATABASE_URL не задан или Postgres недоступен — используется локальный JSON-файл.
+DB_PATH = os.getenv("DB_PATH", "users.json")
+PG_TABLE = "market_pulse_tinydb"
+PG_ROW_KEY = "tinydb"
+
+
+def parse_database_url(url):
+    """Разбирает postgres:// / postgresql:// URL в параметры подключения pg8000."""
+    url = (url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("postgres", "postgresql", "postgresql+pg8000"):
+        raise ValueError(f"Unsupported DATABASE_URL scheme: {parsed.scheme!r}")
+    query = parse_qs(parsed.query)
+    host = parsed.hostname or "localhost"
+    database = unquote(parsed.path.lstrip("/")) or None
+    params = {
+        "user": unquote(parsed.username) if parsed.username else None,
+        "password": unquote(parsed.password) if parsed.password is not None else None,
+        "host": host,
+        "port": parsed.port or 5432,
+        "database": database,
+    }
+    sslmode = (query.get("sslmode") or [None])[0]
+    if sslmode is None and "ssl" in query:
+        sslmode = "require" if query["ssl"][0].lower() in ("true", "1", "require") else "disable"
+    params["sslmode"] = (sslmode or "").lower() or None
+    return params
+
+
+def _ssl_context_for(sslmode):
+    if sslmode in (None, "", "disable", "allow"):
+        return None
+    ctx = ssl.create_default_context()
+    if sslmode in ("require", "prefer"):
+        # Как libpq sslmode=require: шифруем, но не проверяем сертификат
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def connect_postgres(url, timeout=10):
+    import pg8000.dbapi  # pure-Python драйвер, ставится на Python 3.14 без компиляции
+    p = parse_database_url(url)
+    sslmode = p.pop("sslmode")
+    kwargs = dict(p, timeout=timeout, ssl_context=_ssl_context_for(sslmode))
+    try:
+        conn = pg8000.dbapi.connect(**kwargs)
+    except Exception as e:
+        msg = str(e).lower()
+        # Провайдер требует SSL, а sslmode не указан — повторяем с SSL
+        if sslmode in (None, "", "prefer", "allow") and ("ssl" in msg or "encrypt" in msg):
+            kwargs["ssl_context"] = _ssl_context_for("require")
+            conn = pg8000.dbapi.connect(**kwargs)
+        else:
+            raise
+    conn.autocommit = False
+    return conn
+
+
+def _is_connection_error(exc):
+    if isinstance(exc, (OSError, ConnectionError)):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if "interface" in name:
+        return True
+    markers = ("connection", "closed", "broken pipe", "terminat", "network", "socket", "eof", "not connected", "ssl", "timeout")
+    return any(m in msg for m in markers)
+
+
+class PostgresStorage(Storage):
+    """Потокобезопасное хранилище TinyDB поверх PostgreSQL (одна строка с JSON)."""
+
+    def __init__(self, database_url, connector=None, table_name=PG_TABLE, row_key=PG_ROW_KEY):
+        self._url = database_url
+        self._connector = connector or connect_postgres
+        self._table = table_name
+        self._key = row_key
+        self._lock = threading.RLock()
+        self._conn = None
+        with self._lock:
+            self._connect()
+            self._ensure_table()
+
+    def _connect(self):
+        self._close_conn()
+        self._conn = self._connector(self._url)
+
+    def _close_conn(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _run(self, fn):
+        """Выполняет fn(conn); при любой ошибке соединения переподключается и повторяет один раз."""
+        with self._lock:
+            try:
+                if self._conn is None:
+                    self._connect()
+                return fn(self._conn)
+            except Exception as first:
+                try:
+                    if self._conn is not None:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                if not _is_connection_error(first):
+                    raise
+                print(f"Postgres connection error ({first!r}); reconnecting...")
+                self._connect()
+                self._ensure_table_raw()
+                return fn(self._conn)
+
+    def _ensure_table_raw(self):
+        cur = self._conn.cursor()
+        cur.execute(
+            f"CREATE TABLE IF NOT EXISTS {self._table} ("
+            "key TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT NOW())"
+        )
+        self._conn.commit()
+
+    def _ensure_table(self):
+        with self._lock:
+            self._run(lambda conn: self._ensure_table_raw())
+
+    def read(self):
+        def op(conn):
+            cur = conn.cursor()
+            cur.execute(f"SELECT data FROM {self._table} WHERE key = %s", (self._key,))
+            row = cur.fetchone()
+            conn.commit()
+            return row
+        with self._lock:
+            row = self._run(op)
+            if not row or row[0] is None:
+                return None
+            data = row[0]
+            if isinstance(data, (bytes, bytearray, memoryview)):
+                data = bytes(data).decode("utf-8")
+            if isinstance(data, str):
+                data = json.loads(data) if data.strip() else None
+            return data
+
+    def write(self, data):
+        payload = json.dumps(data, ensure_ascii=False)
+        def op(conn):
+            cur = conn.cursor()
+            cur.execute(
+                f"INSERT INTO {self._table} (key, data, updated_at) VALUES (%s, %s, NOW()) "
+                "ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()",
+                (self._key, payload),
+            )
+            conn.commit()
+        with self._lock:
+            self._run(op)
+
+    def close(self):
+        with self._lock:
+            self._close_conn()
+
+
+def _seed_from_local_file(storage, path):
+    """При первом подключении к пустой Postgres переносит существующий локальный users.json."""
+    try:
+        if storage.read() is None and os.path.exists(path) and os.path.getsize(path) > 0:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data:
+                storage.write(data)
+                print(f"Seeded PostgreSQL storage from local {path}")
+    except Exception as e:
+        print(f"Could not seed PostgreSQL from {path}: {e}")
+
+
+def create_database():
+    global DB_PATH
+    DB_PATH = os.getenv("DB_PATH", "users.json")
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url:
+        try:
+            storage = PostgresStorage(database_url)
+            _seed_from_local_file(storage, DB_PATH)
+            print("Storage: PostgreSQL (DATABASE_URL) — data persists across redeploys")
+            # TinyDB вызывает storage(...) как фабрику, поэтому отдаём готовый экземпляр через обёртку
+            return TinyDB(storage=lambda *a, **k: storage)
+        except Exception as e:
+            print(f"WARNING: DATABASE_URL is set but PostgreSQL connection failed: {e!r}. "
+                  f"Falling back to local file {DB_PATH} (data will be lost on Render redeploy).")
+            return TinyDB(DB_PATH, storage=JSONStorage)
+    print(f"WARNING: DATABASE_URL is not set; using local JSON storage at {DB_PATH}. "
+          "On Render this file is wiped on every redeploy/restart — set DATABASE_URL to a PostgreSQL database to keep users and subscriptions.")
+    return TinyDB(DB_PATH, storage=JSONStorage)
+
+
+DB = create_database()
 USERS_DB = DB.table("users")
 LANG_DB = DB.table("languages")
 SIGNALS_DB = DB.table("signals")
@@ -315,7 +518,7 @@ def is_allowed(user_id):
 def register_user(user_id):
     User = Query()
     if not USERS_DB.get(User.id == user_id):
-        USERS_DB.insert({"id": user_id, "expires": (datetime.now() + timedelta(days=FREE_DAYS)).isoformat(), "is_pro": False})
+        USERS_DB.insert({"id": user_id, "expires": (datetime.now() + timedelta(days=FREE_DAYS)).isoformat(), "is_pro": False, "pending_trial_welcome": True})
         return True
     return False
 
@@ -524,26 +727,41 @@ def cmd_morning(message):
     bot.reply_to(message, lang["morning_digest"].format(indices=indices, gainers=gainers, losers=losers, signal=signal_ticker), parse_mode="Markdown")
 
 # ─── СТАРТ ──────────────────────────────────────────────
+def consume_trial_welcome(user_id):
+    """True один раз — для только что зарегистрированного пользователя (показать welcome_trial)."""
+    User = Query(); user = USERS_DB.get(User.id == user_id)
+    if user and user.get("pending_trial_welcome"):
+        USERS_DB.update({"pending_trial_welcome": False}, User.id == user_id)
+        return True
+    return False
+
+def send_expired_notice(uid, lang):
+    """Истёкший триал/подписка: сообщаем и сразу показываем варианты оплаты."""
+    bot.send_message(uid, lang["welcome_no_access"].format(owner=OWNER_USERNAME), parse_mode="Markdown")
+    show_payment_options_for(uid, lang)
+
+def send_welcome_state(uid, first_name, lang):
+    if not is_allowed(uid):
+        send_expired_notice(uid, lang); return
+    days = days_left(uid); pro = is_pro(uid)
+    if consume_trial_welcome(uid) and not pro:
+        text = lang["welcome_trial"].format(name=first_name, days=FREE_DAYS, sig_limit=FREE_SIGNALS_PER_DAY)
+    else:
+        consume_trial_welcome(uid)
+        pro_status = "🔓 PRO — безлимит + утренняя сводка + сравнение" if pro else f"🆓 Бесплатно — {FREE_SIGNALS_PER_DAY} сигналов/день"
+        text = lang["welcome_back"].format(name=first_name, days=days, pro_status=pro_status)
+    bot.send_message(uid, text, parse_mode="Markdown", reply_markup=main_menu(lang))
+
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
     uid = message.from_user.id; save_ping()
-    args = message.text.split(); is_invite = len(args) > 1 and args[1] == "invite"
+    # Любой /start (с invite, реферальным параметром или без) открывает 7-дневный триал новому пользователю
+    register_user(uid)
     existing = get_user_lang(uid)
     if not existing:
         bot.send_message(uid, "🌐 Выберите язык / Choose language:", reply_markup=lang_menu())
-        if is_invite: register_user(uid)
         return
-    lang = existing
-    is_new = register_user(uid) if is_invite else False
-    if not is_allowed(uid):
-        bot.send_message(uid, lang["welcome_no_access"].format(owner=OWNER_USERNAME), parse_mode="Markdown"); return
-    days = days_left(uid); pro = is_pro(uid)
-    if is_new and is_invite:
-        text = lang["welcome_trial"].format(name=message.from_user.first_name, days=FREE_DAYS, sig_limit=FREE_SIGNALS_PER_DAY)
-    else:
-        pro_status = "🔓 PRO — безлимит + утренняя сводка + сравнение" if pro else f"🆓 Бесплатно — {FREE_SIGNALS_PER_DAY} сигналов/день"
-        text = lang["welcome_back"].format(name=message.from_user.first_name, days=days, pro_status=pro_status)
-    bot.send_message(uid, text, parse_mode="Markdown", reply_markup=main_menu(lang))
+    send_welcome_state(uid, message.from_user.first_name, existing)
 
 def main_menu(lang):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -581,15 +799,23 @@ def callback_lang(call):
     uid = call.from_user.id; code = call.data.replace("lang_", "")
     set_user_lang(uid, code); lang = LANG[code]
     bot.answer_callback_query(call.id, lang["lang_set"]); bot.delete_message(uid, call.message.message_id)
-    if is_allowed(uid):
-        days = days_left(uid); pro = is_pro(uid)
-        pro_status = "🔓 PRO" if pro else f"🆓 Free — {FREE_SIGNALS_PER_DAY} сигналов/день"
-        bot.send_message(uid, lang["welcome_back"].format(name=call.from_user.first_name, days=days, pro_status=pro_status), parse_mode="Markdown", reply_markup=main_menu(lang))
-    else: bot.send_message(uid, lang["welcome_no_access"].format(owner=OWNER_USERNAME), parse_mode="Markdown")
+    register_user(uid)  # на случай, если язык выбран без предварительного /start
+    if not is_allowed(uid):
+        send_expired_notice(uid, lang); return
+    if consume_trial_welcome(uid) and not is_pro(uid):
+        text = lang["welcome_trial"].format(name=call.from_user.first_name, days=FREE_DAYS, sig_limit=FREE_SIGNALS_PER_DAY)
+        bot.send_message(uid, text, parse_mode="Markdown", reply_markup=main_menu(lang)); return
+    days = days_left(uid); pro = is_pro(uid)
+    pro_status = "🔓 PRO" if pro else f"🆓 Free — {FREE_SIGNALS_PER_DAY} сигналов/день"
+    bot.send_message(uid, lang["welcome_back"].format(name=call.from_user.first_name, days=days, pro_status=pro_status), parse_mode="Markdown", reply_markup=main_menu(lang))
 
 @bot.message_handler(commands=['me'])
 def cmd_me(message):
-    if not is_allowed(message.from_user.id): return
+    if not is_allowed(message.from_user.id):
+        lang = get_lang(message)
+        bot.reply_to(message, lang["sub_expired"])
+        show_payment_options_for(message.from_user.id, lang)
+        return
     lang = get_lang(message); uid = message.from_user.id; save_ping()
     days = days_left(uid); pro = is_pro(uid); sig_today = get_signals_today(uid)
     pro_status = "🔓 PRO" if pro else "🆓 Бесплатно"
@@ -678,7 +904,10 @@ def cmd_lang(message):
 def handle_buttons(message):
     uid = message.from_user.id; lang = get_lang(message); save_ping()
     if message.text == lang["btn_lang"]: bot.send_message(uid, lang["choose"], reply_markup=lang_menu()); return
-    if not is_allowed(uid): bot.reply_to(message, lang["sub_expired"]); return
+    if not is_allowed(uid) and not is_payment_button(message.text):
+        bot.reply_to(message, lang["sub_expired"])
+        show_payment_options_for(uid, lang)
+        return
     t = message.text; pro = is_pro(uid)
     
     if t == "🤖 ИИ-Сигнал":
@@ -831,6 +1060,28 @@ def show_links_group(message, lang, links_dict, title):
     for name, link in links_dict.items(): text += f"{name}: [📊 График]({link})\n"
     text += "\n━━━━━━━━━━━━━━━"
     bot.send_message(message.chat.id, text, parse_mode="Markdown", reply_markup=top_market_menu(lang), disable_web_page_preview=True)
+
+PAYMENT_BUTTON_KEYS = [
+    "btn_subscribe", "btn_card_pay", "btn_crypto_pay", "btn_ton_pay",
+    "btn_tariff_30", "btn_tariff_90", "btn_tariff_365",
+    "crypto_tariff_30", "crypto_tariff_90", "crypto_tariff_365",
+    "ton_tariff_30", "ton_tariff_90", "ton_tariff_365",
+    "btn_back_sub", "btn_help",
+]
+
+def is_payment_button(text):
+    """Кнопки оплаты/подписки доступны даже после окончания триала."""
+    for code in LANG:
+        if text in {LANG[code].get(k) for k in PAYMENT_BUTTON_KEYS}:
+            return True
+    return False
+
+def show_payment_options_for(uid, lang):
+    days = days_left(uid); pro = is_pro(uid)
+    pro_status = "🔓 PRO — безлимит" if pro else "🆓 Бесплатно — 3 сигнала/день"
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
+    markup.add(types.KeyboardButton(lang["btn_card_pay"]), types.KeyboardButton(lang["btn_crypto_pay"]), types.KeyboardButton(lang["btn_ton_pay"]), types.KeyboardButton(lang["btn_back_sub"]))
+    bot.send_message(uid, lang["subscription_info"].format(days=days, pro_status=pro_status), parse_mode="Markdown", reply_markup=markup)
 
 def show_payment_options(message, lang):
     days = days_left(message.from_user.id); pro = is_pro(message.from_user.id)
